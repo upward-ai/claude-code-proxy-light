@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxy Observability</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
+  <style>
+    body { background: #0d0d0d; color: #e0e0e0; font-family: 'Segoe UI', monospace; }
+    #sidebar { width: 320px; min-width: 220px; max-width: 400px; background: #111; border-right: 1px solid #222; height: 100vh; overflow-y: auto; }
+    #detail-panel { flex: 1; height: 100vh; overflow-y: auto; background: #0d0d0d; }
+    .log-item { cursor: pointer; border-bottom: 1px solid #1e1e1e; padding: 10px 14px; transition: background 0.15s; }
+    .log-item:hover { background: #1a1a1a; }
+    .log-item.active { background: #1f1f1f; border-left: 3px solid #fff; }
+    .badge-request { background: #1a3a5c; color: #7ec8ff; }
+    .badge-response { background: #1a3a1a; color: #7eff9a; }
+    .badge-error { background: #3a1a1a; color: #ff7e7e; }
+    .field-label { color: #888; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 2px; }
+    .field-value { color: #e8e8e8; font-size: 0.92rem; word-break: break-all; }
+    .field-value.mono { font-family: monospace; font-size: 0.85rem; }
+    .field-card { background: #141414; border: 1px solid #222; border-radius: 6px; padding: 12px 16px; margin-bottom: 10px; }
+    .field-card.highlight { border-color: #333; }
+    textarea.log-text { background: #0a0a0a; color: #c8ffc8; border: 1px solid #222; font-family: monospace; font-size: 0.82rem; resize: vertical; width: 100%; min-height: 120px; border-radius: 4px; padding: 10px; }
+    .toolbar { background: #111; border-bottom: 1px solid #222; padding: 10px 16px; }
+    .file-selector select { background: #1a1a1a; color: #e0e0e0; border: 1px solid #333; border-radius: 4px; padding: 5px 10px; font-size: 0.88rem; }
+    .empty-state { color: #444; text-align: center; padding: 60px 20px; }
+    .ts-badge { font-size: 0.7rem; color: #555; }
+    .model-name { font-size: 0.82rem; color: #bbb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 200px; }
+    .token-pill { background: #1e1e1e; border: 1px solid #2a2a2a; border-radius: 20px; padding: 2px 10px; font-size: 0.75rem; color: #aaa; }
+    .divider-label { font-size: 0.7rem; color: #444; text-transform: uppercase; letter-spacing: 0.1em; padding: 6px 0 2px; }
+    #no-selection { color: #333; }
+    .filter-bar input { background: #1a1a1a; border: 1px solid #2a2a2a; color: #ccc; border-radius: 4px; padding: 5px 10px; font-size: 0.85rem; width: 100%; }
+    .filter-bar input::placeholder { color: #444; }
+    .refresh-btn { background: none; border: 1px solid #2a2a2a; color: #888; border-radius: 4px; padding: 4px 10px; font-size: 0.82rem; cursor: pointer; }
+    .refresh-btn:hover { border-color: #555; color: #ccc; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: #0d0d0d; }
+    ::-webkit-scrollbar-thumb { background: #2a2a2a; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div class="d-flex" style="height:100vh;overflow:hidden;">
+    <!-- Sidebar -->
+    <div id="sidebar" class="d-flex flex-column">
+      <div class="toolbar">
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <i class="bi bi-activity" style="color:#fff"></i>
+          <span style="font-weight:600;font-size:1rem;color:#fff">Observability</span>
+          <button class="refresh-btn ms-auto" id="refreshBtn" title="Refresh"><i class="bi bi-arrow-clockwise"></i></button>
+        </div>
+        <div class="file-selector mb-2">
+          <select id="fileSelect" class="w-100">
+            <option value="">-- select log file --</option>
+          </select>
+        </div>
+        <div class="filter-bar">
+          <input type="text" id="filterInput" placeholder="Filter by model, event, session..." />
+        </div>
+      </div>
+      <div id="logList" class="flex-grow-1" style="overflow-y:auto;">
+        <div class="empty-state"><i class="bi bi-file-earmark-text" style="font-size:2rem"></i><br/>Select a log file</div>
+      </div>
+      <div class="p-2" style="border-top:1px solid #1e1e1e;">
+        <span id="recordCount" style="font-size:0.75rem;color:#444;">0 records</span>
+      </div>
+    </div>
+
+    <!-- Detail Panel -->
+    <div id="detail-panel" class="p-4">
+      <div id="no-selection" class="empty-state" style="margin-top:80px;">
+        <i class="bi bi-layout-text-sidebar-reverse" style="font-size:3rem"></i>
+        <div class="mt-3" style="font-size:1rem;">Select a log record</div>
+      </div>
+      <div id="detail-content" style="display:none;"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { LitElement, html, css } from 'https://cdn.jsdelivr.net/gh/lit/dist@3/core/lit-core.min.js';
+
+    // ── Field renderer component ──────────────────────────────────────────────
+    class LogField extends LitElement {
+      static properties = { label: {}, value: {}, type: {} };
+      static styles = css`
+        :host { display: block; margin-bottom: 10px; }
+        .card { background: #141414; border: 1px solid #222; border-radius: 6px; padding: 12px 16px; }
+        .label { color: #666; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 4px; font-family: 'Segoe UI', sans-serif; }
+        .value { color: #e0e0e0; font-size: 0.9rem; word-break: break-all; }
+        .value.mono { font-family: monospace; font-size: 0.83rem; color: #c8ffc8; }
+        textarea { background: #0a0a0a; color: #c8ffc8; border: 1px solid #1e1e1e; font-family: monospace; font-size: 0.8rem; resize: vertical; width: 100%; min-height: 100px; border-radius: 4px; padding: 10px; box-sizing: border-box; }
+        .null-val { color: #333; font-style: italic; font-size: 0.85rem; }
+        .bool-true { color: #7eff9a; }
+        .bool-false { color: #ff7e7e; }
+        .num-val { color: #7ec8ff; font-family: monospace; }
+      `;
+      render() {
+        const v = this.value;
+        let content;
+        if (v === null || v === undefined) {
+          content = html`<span class="null-val">null</span>`;
+        } else if (typeof v === 'boolean') {
+          content = html`<span class="value ${v ? 'bool-true' : 'bool-false'}">${v ? 'true' : 'false'}</span>`;
+        } else if (typeof v === 'number') {
+          content = html`<span class="value num-val">${v}</span>`;
+        } else if (Array.isArray(v)) {
+          const text = JSON.stringify(v, null, 2);
+          content = html`<textarea readonly>${text}</textarea>`;
+        } else if (typeof v === 'object') {
+          const text = JSON.stringify(v, null, 2);
+          content = html`<textarea readonly style="min-height:${Math.min(40 + text.split('\n').length * 18, 400)}px">${text}</textarea>`;
+        } else if (typeof v === 'string' && v.length > 120) {
+          content = html`<textarea readonly style="min-height:${Math.min(80 + Math.ceil(v.length / 80) * 18, 400)}px">${v}</textarea>`;
+        } else {
+          content = html`<span class="value mono">${v}</span>`;
+        }
+        return html`
+          <div class="card">
+            <div class="label">${this.label}</div>
+            ${content}
+          </div>
+        `;
+      }
+    }
+    customElements.define('log-field', LogField);
+
+    // ── Log detail panel component ────────────────────────────────────────────
+    class LogDetail extends LitElement {
+      static properties = { record: { type: Object } };
+      static styles = css`
+        :host { display: block; }
+        h5 { color: #fff; font-size: 0.95rem; margin: 0 0 16px; }
+        .section-title { color: #444; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.1em; border-bottom: 1px solid #1e1e1e; padding-bottom: 4px; margin: 18px 0 10px; }
+        .event-badge { display: inline-block; padding: 3px 12px; border-radius: 20px; font-size: 0.78rem; font-weight: 600; margin-bottom: 16px; }
+        .ev-request { background: #1a3a5c; color: #7ec8ff; }
+        .ev-response { background: #1a3a1a; color: #7eff9a; }
+        .ev-error { background: #3a1a1a; color: #ff7e7e; }
+      `;
+      render() {
+        if (!this.record) return html``;
+        const r = this.record;
+        const evClass = r.event === 'request' ? 'ev-request' : r.event === 'response' ? 'ev-response' : 'ev-error';
+
+        // Group fields
+        const coreFields = ['event','timestamp','sessionId','model','stream'];
+        const metaFields = ['isNativeAnthropic','messageCount','hasSystem','max_tokens','temperature','top_p','stop_sequences','durationMs','stopReason','inputTokens','outputTokens','totalTokens','error'];
+        const bodyFields = ['system','messages','responseText'];
+
+        const renderGroup = (keys) => keys
+          .filter(k => k in r)
+          .map(k => html`<log-field .label=${k} .value=${r[k]}></log-field>`);
+
+        const otherKeys = Object.keys(r).filter(k => ![...coreFields,...metaFields,...bodyFields].includes(k));
+
+        return html`
+          <span class="event-badge ${evClass}">${r.event ?? 'unknown'}</span>
+          ${renderGroup(coreFields)}
+          ${metaFields.some(k => k in r) ? html`<div class="section-title">Details</div>` : ''}
+          ${renderGroup(metaFields)}
+          ${bodyFields.some(k => k in r && r[k] !== null) ? html`<div class="section-title">Content</div>` : ''}
+          ${renderGroup(bodyFields)}
+          ${otherKeys.length ? html`<div class="section-title">Other</div>${otherKeys.map(k => html`<log-field .label=${k} .value=${r[k]}></log-field>`)}` : ''}
+        `;
+      }
+    }
+    customElements.define('log-detail', LogDetail);
+
+    // ── App logic ─────────────────────────────────────────────────────────────
+    let allRecords = [];
+    let filteredRecords = [];
+    let selectedIndex = -1;
+
+    const fileSelect = document.getElementById('fileSelect');
+    const logList = document.getElementById('logList');
+    const filterInput = document.getElementById('filterInput');
+    const detailContent = document.getElementById('detail-content');
+    const noSelection = document.getElementById('no-selection');
+    const recordCount = document.getElementById('recordCount');
+    const refreshBtn = document.getElementById('refreshBtn');
+
+    async function loadFileList() {
+      try {
+        const res = await fetch('/observability/api/files');
+        const data = await res.json();
+        fileSelect.innerHTML = '<option value="">-- select log file --</option>';
+        (data.files || []).forEach(f => {
+          const opt = document.createElement('option');
+          opt.value = f;
+          opt.textContent = f;
+          fileSelect.appendChild(opt);
+        });
+      } catch(e) {
+        showToast('Failed to load file list', 'error');
+      }
+    }
+
+    async function loadFile(filename) {
+      if (!filename) { allRecords = []; renderList(); return; }
+      try {
+        const res = await fetch('/observability/api/logs?file=' + encodeURIComponent(filename));
+        const data = await res.json();
+        allRecords = data.records || [];
+        applyFilter();
+      } catch(e) {
+        showToast('Failed to load log file', 'error');
+      }
+    }
+
+    function applyFilter() {
+      const q = filterInput.value.trim().toLowerCase();
+      if (!q) { filteredRecords = [...allRecords]; }
+      else {
+        filteredRecords = allRecords.filter(r => {
+          const s = JSON.stringify(r).toLowerCase();
+          return s.includes(q);
+        });
+      }
+      selectedIndex = -1;
+      renderList();
+      showDetail(null);
+    }
+
+    function renderList() {
+      recordCount.textContent = filteredRecords.length + ' records';
+      if (!filteredRecords.length) {
+        logList.innerHTML = '<div class="empty-state"><i class="bi bi-inbox" style="font-size:2rem"></i><br/>No records</div>';
+        return;
+      }
+      logList.innerHTML = '';
+      filteredRecords.forEach((r, i) => {
+        const div = document.createElement('div');
+        div.className = 'log-item' + (i === selectedIndex ? ' active' : '');
+        const evColor = r.event === 'request' ? '#7ec8ff' : r.event === 'response' ? '#7eff9a' : '#ff7e7e';
+        const ts = r.timestamp ? r.timestamp.replace('T',' ').replace('Z','').slice(0,19) : '';
+        const model = r.model || '';
+        const dur = r.durationMs ? ` · ${r.durationMs}ms` : '';
+        div.innerHTML = `
+          <div class="d-flex align-items-center gap-2">
+            <span style="width:8px;height:8px;border-radius:50%;background:${evColor};flex-shrink:0;"></span>
+            <span style="font-size:0.78rem;color:${evColor};font-weight:600;">${r.event || '?'}</span>
+            <span style="font-size:0.7rem;color:#444;margin-left:auto;">${ts}</span>
+          </div>
+          <div class="d-flex align-items-center gap-1 mt-1">
+            <span style="font-size:0.8rem;color:#aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px;">${model}</span>
+            <span style="font-size:0.72rem;color:#555;margin-left:auto;">${dur}</span>
+          </div>
+        `;
+        div.addEventListener('click', () => selectRecord(i));
+        logList.appendChild(div);
+      });
+    }
+
+    function selectRecord(i) {
+      selectedIndex = i;
+      renderList();
+      showDetail(filteredRecords[i]);
+    }
+
+    function showDetail(record) {
+      if (!record) {
+        detailContent.style.display = 'none';
+        noSelection.style.display = '';
+        return;
+      }
+      noSelection.style.display = 'none';
+      detailContent.style.display = '';
+      detailContent.innerHTML = '';
+      const el = document.createElement('log-detail');
+      el.record = record;
+      detailContent.appendChild(el);
+    }
+
+    function showToast(msg, type) {
+      const t = document.createElement('div');
+      t.style.cssText = `position:fixed;bottom:24px;right:24px;background:${type==='error'?'#3a1a1a':'#1a3a1a'};color:${type==='error'?'#ff7e7e':'#7eff9a'};border:1px solid #333;border-radius:6px;padding:10px 18px;font-size:0.85rem;z-index:9999;`;
+      t.textContent = msg;
+      document.body.appendChild(t);
+      setTimeout(() => t.remove(), 3000);
+    }
+
+    fileSelect.addEventListener('change', () => loadFile(fileSelect.value));
+    filterInput.addEventListener('input', applyFilter);
+    refreshBtn.addEventListener('click', async () => {
+      await loadFileList();
+      if (fileSelect.value) await loadFile(fileSelect.value);
+    });
+
+    loadFileList();
+  </script>
+</body>
+</html>
